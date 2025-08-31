@@ -4,6 +4,7 @@ import aiohttp
 import requests
 import asyncio
 import sys
+import signal
 from playwright.async_api import async_playwright
 from dotenv import load_dotenv
 import re
@@ -17,7 +18,7 @@ from primary_filter import rank
 '''
 ========= How to Use =========
 
-    python3.12 main.py in/in50k.jsonl out/out50k.jsonl 10000
+    python3.12 main.py in/in50k.jsonl ../out/out50k.jsonl 50000
 
 ==============================
 
@@ -25,8 +26,21 @@ from primary_filter import rank
 
 load_dotenv()
 
-# Shared HTTP session with DummyCookieJar for performance
 _http_session = None
+
+PAGE_SEMAPHORE = asyncio.Semaphore(20)
+
+shutdown_flag = False
+
+def signal_handler(signum, frame):
+    """Handle graceful shutdown on SIGINT/SIGTERM"""
+    global shutdown_flag
+    print(f"\nReceived signal {signum}. Initiating graceful shutdown...")
+    shutdown_flag = True
+
+signal.signal(signal.SIGINT, signal_handler)
+if hasattr(signal, 'SIGTERM'):
+    signal.signal(signal.SIGTERM, signal_handler)
 
 async def get_http_session():
     global _http_session
@@ -61,10 +75,10 @@ def batched(itin, n):
 
 model = init_minilm()
 
-def rank_sentences(query: str, sentences: list[str], model: CrossEncoder = model, top_k: int = 5, batch_size: int = 64, max_sentences: int = 50): 
+def rank_sentences(query: str, sentences: list[str], model: CrossEncoder = model, top_k: int = 5, batch_size: int = 25, max_sentences: int = 25): 
     if not sentences:
         return ""
-    sentences = rank(sentences, query)[:max_sentences] # uses slightly smarter cutoff
+    sentences = rank(sentences, query, max_sentences) # uses slightly smarter cutoff
     
     pairs = [(query, s) for s in sentences]
     scores = []
@@ -96,10 +110,14 @@ def split_sentences(text: str) -> list[str]: # hopefully hard coding sentence sp
         end = m.end()
         sentence = text[start:end].strip()
         if len(sentence) > 3 and not sentence.endswith(('Mr.', 'Mrs.', 'Dr.', 'vs.', 'etc.', 'e.g.', 'i.e.')):
+            if len(sentence) > 1500:
+                sentence = sentence[:1500] + "..."
             parts.append(sentence)
         start = end
     last_part = text[start:].strip()
     if len(last_part) > 3:
+        if len(last_part) > 1500:
+            last_part = last_part[:1500] + "..."
         parts.append(last_part)
     
     return parts
@@ -228,24 +246,37 @@ async def fetch_page_text_only(query, context, url: str): # Extract text only, n
         elif se_site_param(urlparse(url).netloc):
             text = await fetch_stackexchange(url)
         else:
-            page = await context.new_page()
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=5000)
-                text = await page.evaluate("""
-                () => {
-                    let content = document.querySelector('main, article, [role="main"], .content, .post, .entry');
-                    if (!content) {
-                        content = document.body;
-                    }
-                    let text = content.innerText || content.textContent || '';
-                    
-                    text = text.replace(/\\s+/g, ' ').trim();
+            async with PAGE_SEMAPHORE:
+                page = None
+                try:
+                    page = await context.new_page()
+                    await page.goto(url, wait_until="domcontentloaded", timeout=5000)
+                    text = await page.evaluate("""
+                    () => {
+                        let content = document.querySelector('main, article, [role="main"], .content, .post, .entry');
+                        if (!content) {
+                            content = document.body;
+                        }
+                        let text = content.innerText || content.textContent || '';
+                        
+                        text = text.replace(/\\s+/g, ' ').trim();
 
-                    return text;
-                }
-            """)
-            finally:
-                await page.close()
+                        return text;
+                    }
+                """)
+                except Exception as page_error:
+                    if page:
+                        try:
+                            await page.close()
+                        except:
+                            pass  # Ignore errors when closing page after an error
+                    raise page_error
+                finally:
+                    if page:
+                        try:
+                            await page.close()
+                        except:
+                            pass  # Ignore errors when closing page
         
         if text and len(text.strip()) > 100:
             return text
@@ -265,32 +296,48 @@ async def rank_text_async(query: str, text: str):
 
 
 async def process_batch(questions, output_file):
+    global shutdown_flag
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=True)
         
-        results_batch = []
-        
-        with tqdm(total=len(questions), desc="Processing questions", unit="q") as pbar:
-            for i, question in enumerate(questions, 1):
-                context = await browser.new_context()
-                try:
-                    pbar.set_description(f"Searching: {question[:50]}...")
-                    result = await get_search_results_text(question, context)
-                    results_batch.append(result)
-                    pbar.update(1)
-                except Exception as e:
-                    pbar.set_description(f"Error: {question[:30]}...")
-                    results_batch.append({"query": question, "total_results": 0, "results": [], "error": str(e)})
-                    pbar.update(1)
-                finally:
-                    await context.close()
-                
-                if i % 10 == 0 or i == len(questions):
-                    for result in results_batch:
-                        save_result(result, output_file)
-                    results_batch = []  # Clear the batch
-        
-        await browser.close()
+        try:
+            results_batch = []
+            
+            with tqdm(total=len(questions), desc="Processing questions", unit="q") as pbar:
+                for i, question in enumerate(questions, 1):
+                    # Check for shutdown signal
+                    if shutdown_flag:
+                        print("\nShutdown requested. Saving current batch and exiting...")
+                        break
+                        
+                    context = None
+                    try:
+                        context = await browser.new_context()
+                        pbar.set_description(f"Searching: {question[:50]}...")
+                        result = await get_search_results_text(question, context)
+                        results_batch.append(result)
+                        pbar.update(1)
+                    except Exception as e:
+                        pbar.set_description(f"Error: {question[:30]}...")
+                        results_batch.append({"query": question, "total_results": 0, "results": [], "error": str(e)})
+                        pbar.update(1)
+                        print(f"Error processing question '{question[:50]}...': {str(e)}")
+                    finally:
+                        if context:
+                            try:
+                                await context.close()
+                            except Exception as close_error:
+                                print(f"Error closing context: {str(close_error)}")
+                    
+                    if i % 10 == 0 or i == len(questions) or shutdown_flag:
+                        for result in results_batch:
+                            save_result(result, output_file)
+                        results_batch = []  # Clear the batch
+        finally:
+            try:
+                await browser.close()
+            except Exception as browser_close_error:
+                print(f"Error closing browser: {str(browser_close_error)}")
 
 
 async def get_search_results_text(query: str, context=None):
@@ -298,27 +345,28 @@ async def get_search_results_text(query: str, context=None):
     if not search_results:
         print("Error occurred when searching Google: no/None search results")
         return {"query": query, "total_results": 0, "results": []}
+
     if not context:
-        playwright_instance = async_playwright()
-        p = await playwright_instance.start()
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context()
-        close_context = True
-    else:
-        close_context = False
+        raise ValueError("Context must be provided to get_search_results_text")
     
     try:
         text_tasks = [
             fetch_page_text_only(query, context, result['url'])
             for result in search_results[:10]
         ]
-        raw_texts = await asyncio.gather(*text_tasks, return_exceptions=True)
+        raw_texts = await asyncio.wait_for(
+            asyncio.gather(*text_tasks, return_exceptions=True), 
+            timeout=60.0
+        )
         
         ranking_tasks = [
             rank_text_async(query, text if not isinstance(text, Exception) else f"Error: {str(text)}")
             for text in raw_texts
         ]
-        ranked_texts = await asyncio.gather(*ranking_tasks, return_exceptions=True)
+        ranked_texts = await asyncio.wait_for(
+            asyncio.gather(*ranking_tasks, return_exceptions=True),
+            timeout=30.0 
+        )
         
         results = []
         for i, (result, text) in enumerate(zip(search_results[:10], ranked_texts), 1):
@@ -337,10 +385,23 @@ async def get_search_results_text(query: str, context=None):
             "total_results": len(results),
             "results": results
         }
-    finally:
-        if close_context:
-            await context.close()
-            await browser.close()
+    except asyncio.TimeoutError:
+        print(f"Timeout occurred while processing query: {query[:50]}...")
+        return {
+            "query": query,
+            "total_results": 0,
+            "results": [],
+            "error": "Timeout occurred"
+        }
+    except Exception as e:
+        # Log the error but don't close the context here since it's managed by caller
+        print(f"Error in get_search_results_text: {str(e)}")
+        return {
+            "query": query,
+            "total_results": 0,
+            "results": [],
+            "error": str(e)
+        }
 
 async def main():
     if len(sys.argv) < 3 or len(sys.argv) > 4:
