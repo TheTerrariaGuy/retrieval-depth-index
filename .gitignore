@@ -2,3 +2,5 @@ unused/
 __pycache__/
 data/
 .env
+out/
+.venv/
