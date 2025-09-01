@@ -28,7 +28,7 @@ load_dotenv()
 
 _http_session = None
 
-PAGE_SEMAPHORE = asyncio.Semaphore(20)
+PAGE_SEMAPHORE = asyncio.Semaphore(10)
 
 shutdown_flag = False
 
@@ -239,7 +239,7 @@ async def fetch_stackexchange(post_url: str, pagesize: int = 100) -> str:
     
     return "\n".join(c.get("body", "") for c in comments if c.get("body"))
 
-async def fetch_page_text_only(query, context, url: str): # Extract text only, no ranking
+async def fetch_page_text_only(query, context, url: str): 
     try:
         if url.startswith("https://www.reddit.com/"):
             text = await fetch_reddit(url)
@@ -269,14 +269,14 @@ async def fetch_page_text_only(query, context, url: str): # Extract text only, n
                         try:
                             await page.close()
                         except:
-                            pass  # Ignore errors when closing page after an error
+                            pass  
                     raise page_error
                 finally:
                     if page:
                         try:
                             await page.close()
                         except:
-                            pass  # Ignore errors when closing page
+                            pass  
         
         if text and len(text.strip()) > 100:
             return text
@@ -314,12 +314,38 @@ async def process_batch(questions, output_file):
                     try:
                         context = await browser.new_context()
                         pbar.set_description(f"Searching: {question[:50]}...")
-                        result = await get_search_results_text(question, context)
-                        results_batch.append(result)
+                        
+                        try:
+                            result = await asyncio.wait_for(
+                                get_search_results_text(question, context),
+                                timeout=60.0  # 1 minute max per question
+                            )
+                            results_batch.append(result)
+                        except asyncio.TimeoutError:
+                            timeout_result = {
+                                "query": question,
+                                "total_results": 0,
+                                "results": [],
+                                "error": "MAIN_TIMEOUT: Question processing exceeded 120 seconds",
+                                "timeout_occurred": True,
+                                "timestamp": asyncio.get_event_loop().time()
+                            }
+                            results_batch.append(timeout_result)
+                            pbar.set_description(f"TIMEOUT: {question[:30]}...")
+                            print(f"TIMEOUT: Question {i} exceeded 60s limit: '{question[:60]}...'")
+
                         pbar.update(1)
+                        
                     except Exception as e:
                         pbar.set_description(f"Error: {question[:30]}...")
-                        results_batch.append({"query": question, "total_results": 0, "results": [], "error": str(e)})
+                        error_result = {
+                            "query": question, 
+                            "total_results": 0, 
+                            "results": [], 
+                            "error": f"EXCEPTION: {str(e)}",
+                            "exception_occurred": True
+                        }
+                        results_batch.append(error_result)
                         pbar.update(1)
                         print(f"Error processing question '{question[:50]}...': {str(e)}")
                     finally:

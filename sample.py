@@ -34,7 +34,7 @@ def main():
     seed = int(sys.argv[4]) if len(sys.argv) > 4 else 67
     
     # Ensure input file is in data/ directory
-    data_dir = Path("data")
+    data_dir = Path("in")
     input_path = data_dir / input_file
     
     if not input_path.exists():
