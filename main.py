@@ -13,7 +13,7 @@ import torch
 from itertools import islice
 from urllib.parse import urlparse
 from tqdm import tqdm
-from primary_filter import rank
+from utils.primary_filter import rank
 
 '''
 ========= How to Use =========
@@ -420,7 +420,6 @@ async def get_search_results_text(query: str, context=None):
             "error": "Timeout occurred"
         }
     except Exception as e:
-        # Log the error but don't close the context here since it's managed by caller
         print(f"Error in get_search_results_text: {str(e)}")
         return {
             "query": query,
@@ -455,7 +454,6 @@ async def main():
         else:
             print("No remaining questions to process.")
     finally:
-        # Clean up the shared HTTP session
         global _http_session
         if _http_session:
             await _http_session.close()

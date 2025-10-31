@@ -4,3 +4,6 @@ data/
 .env
 out/
 .venv/
+modernbert-finetuned/
+*.csv
+*.jsonl
